@@ -5747,7 +5747,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                 .into_iter()
                 .map(|text| state.frontend.tokenizer().token_to_id(text).unwrap())
                 .collect();
-            let body = json!({
+            let mut body = json!({
                 "input": "a",
                 "stream": stream,
                 "max_output_tokens": if termination == crate::output::Termination::OutputLimit { 1 } else { 16 },
@@ -5755,6 +5755,11 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
                 "tool_choice": tool_choice,
                 "text": {"format": text_format}
             });
+            if label == "completed_json_object" {
+                body["tools"].as_array_mut().unwrap().insert(0, json!({"type":"web_search"}));
+                body["tool_choice"] = json!({"type":"web_search"});
+                body["input"] = json!([{"type":"web_search_call"}, {"role":"user","content":"a"}]);
+            }
             let handle = tokio::spawn(send(state, body));
             let incoming = match tokio::task::spawn_blocking(move || {
                 receiver.recv_timeout(std::time::Duration::from_secs(5))

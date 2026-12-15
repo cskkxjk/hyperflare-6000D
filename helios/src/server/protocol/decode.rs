@@ -295,6 +295,10 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
+fn hosted_search(kind: Option<&str>) -> bool {
+    matches!(kind, Some("web_search" | "web_search_2025_08_26"))
+}
+
 fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
     let instructions = if present(body, "instructions") {
         Some(field(body, "instructions")?.to_owned())
@@ -309,11 +313,27 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
     } else {
         array(body, "input")?.to_vec()
     };
-    for item in items {
+    let mut pending = std::collections::HashSet::new();
+    for item in &items {
         let kind = item
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
+        match kind {
+            "function_call" | "custom_tool_call" => {
+                pending.insert(field(item, "call_id")?);
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                pending.remove(field(item, "call_id")?);
+            }
+            "web_search_call" => {
+                if !pending.is_empty() {
+                    return Err("web_search_call requires results for preceding tool calls".into());
+                }
+                continue;
+            }
+            _ => {}
+        }
         let (role, parts) = match kind {
             "message" => (
                 serde_json::from_value(item["role"].clone()).map_err(|_| "invalid input role")?,
@@ -903,6 +923,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     let tool_choice = match body.get("tool_choice").filter(|v| !v.is_null()) {
         None => ToolChoice::Auto,
         Some(v) if v == "auto" || v["type"] == "auto" => ToolChoice::Auto,
+        Some(v) if protocol == Protocol::Responses && hosted_search(v["type"].as_str()) => ToolChoice::Auto,
         Some(v) if v == "none" || v["type"] == "none" => ToolChoice::None,
         Some(v) if v == "required" => ToolChoice::Required,
         Some(v) if protocol == Protocol::Messages && v["type"] == "any" => ToolChoice::Required,
@@ -959,6 +980,9 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     if present(&body, "tools") {
         let mut namespaces = std::collections::HashSet::new();
         for v in array(&body, "tools")? {
+            if protocol == Protocol::Responses && hosted_search(v["type"].as_str()) {
+                continue;
+            }
             if protocol == Protocol::Responses && v["type"] == "namespace" {
                 let namespace = field(v, "name")?;
                 if !namespaces.insert(namespace) {
@@ -1083,13 +1107,11 @@ pub(crate) fn attach_raw_strict_tool_parameters(
     for raw_entry in raw_tools {
         let entry = crate::grammar::strict::raw_json_object_fields(raw_entry)
             .ok_or("failed to scan strict tool entry JSON")?;
-        let is_namespace = protocol == Protocol::Responses
-            && entry
-                .get("type")
-                .and_then(|v| serde_json::from_str::<String>(v).ok())
-                .as_deref()
-                == Some("namespace");
-        if is_namespace {
+        let kind = entry.get("type").and_then(|v| serde_json::from_str::<String>(v).ok());
+        if protocol == Protocol::Responses && hosted_search(kind.as_deref()) {
+            continue;
+        }
+        if protocol == Protocol::Responses && kind.as_deref() == Some("namespace") {
             let raw_namespace = entry
                 .get("name")
                 .and_then(|v| serde_json::from_str::<String>(v).ok())

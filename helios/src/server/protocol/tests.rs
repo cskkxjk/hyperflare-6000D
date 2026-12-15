@@ -1056,6 +1056,48 @@ fn all_completion_prompt_forms_and_choice_counts() {
     }
 }
 #[test]
+fn responses_ignore_hosted_search_but_keep_client_tools() {
+    for kind in ["web_search", "web_search_2025_08_26"] {
+        let body = json!({"input":"hello", "stream":true, "tools":[{"type":kind}],
+            "tool_choice":{"type":kind}});
+        let decoded = decode(Protocol::Responses, body, false).unwrap();
+        assert!(decoded.stream);
+        assert!(decoded.request.tools.is_empty());
+        assert_eq!(decoded.request.tool_choice, ToolChoice::Auto);
+        let mixed = json!({"input":"hello", "tools":[{"type":kind},
+            {"type":"function","name":"web_search","strict":true,"parameters":{"type":"object"}},
+            {"type":"namespace","name":"db","tools":[{"type":"function","name":"lookup"}]},
+            {"type":"custom","name":"apply_patch"}],
+            "tool_choice":{"type":"function","name":"web_search"}});
+        let mut req = request(Protocol::Responses, mixed.clone());
+        attach_raw_strict_tool_parameters(Protocol::Responses, mixed.to_string().as_bytes(), &mut req.tools).unwrap();
+        assert_eq!(req.tools.len(), 3);
+        assert_eq!(req.tools[0].raw_parameters.as_deref(), Some(r#"{"type":"object"}"#));
+        assert_eq!(req.tools[1].native_name(), "db__lookup");
+        assert!(req.tools[2].custom);
+        assert_eq!(req.tool_choice, ToolChoice::Named("web_search".into()));
+        for protocol in [Protocol::Chat, Protocol::Messages] {
+            let other = json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":5,
+                "tools":[{"type":kind}]});
+            assert!(decode(protocol, other, false).is_err());
+        }
+    }
+}
+
+#[test]
+fn responses_search_history_requires_completed_client_calls() {
+    let call = json!({"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"});
+    let result = json!({"type":"function_call_output","call_id":"a","output":"done"});
+    let search = json!({"type":"web_search_call","id":"ws_1"});
+    let user = json!({"role":"user","content":"hello"});
+    let invalid = json!({"input":[user,call,search,result]});
+    assert!(decode(Protocol::Responses, invalid, false).is_err());
+    let req = request(Protocol::Responses, json!({"input":[user,call,result,search]}));
+    let Input::Conversation(messages) = req.input else { panic!() };
+    assert_eq!(messages.len(), 3);
+}
+
+#[test]
 fn unsupported_controls_are_rejected_before_generation() {
     for field in [
         json!({"store":true}),
@@ -1067,7 +1109,7 @@ fn unsupported_controls_are_rejected_before_generation() {
         json!({"tool_choice":{"type":"function","name":"lookup"}}),
         json!({"truncation":"auto"}),
         json!({"tools":[{"type":"custom","name":"f","strict":true}]}),
-        json!({"tools":[{"type":"web_search"}]}),
+        json!({"tools":[{"type":"unknown_hosted_tool"}]}),
         json!({"audio":{"voice":"alloy"}}),
     ] {
         let mut body = json!({"input":"x"});
